@@ -266,7 +266,12 @@ class NotificationManager:
             if backup_info:
                 file_count = backup_info.get('file_count', 0)
                 total_size = backup_info.get('total_size_human', 'Unknown')
-                content_lines.append(f"   Files: {file_count}, Size: {total_size}")
+                if 'guests_expected' in backup_info:
+                    content_lines.append(f"   Guests: {backup_info.get('guest_count', 0)}/"
+                                         f"{backup_info['guests_expected']} fresh, "
+                                         f"latest set size: {total_size}")
+                else:
+                    content_lines.append(f"   Files: {file_count}, Size: {total_size}")
             
             # Add space info if available
             space_info = result.get('info', {}).get('space', {})

@@ -6,6 +6,8 @@ free space checking, and backup freshness validation.
 """
 
 import os
+import re
+import time
 import logging
 from pathlib import Path
 from typing import Dict, List, Any, Optional, Tuple
@@ -131,7 +133,10 @@ class BackupChecker:
         min_size = backup_config.min_size
         
         self.logger.debug(f"Checking backup freshness for {backup_dir} (max age: {days} days, min size: {min_size})")
-        
+
+        if self._find_vzdump_archives(backup_dir):
+            return self.check_vzdump_freshness(backup_config)
+
         try:
             # Get files modified within specified days (only in backup directory, not subdirectories)
             # Function returns list of tuples: (filename, size_bytes, modification_timestamp)
@@ -195,6 +200,86 @@ class BackupChecker:
             self.logger.error(error_msg)
             return False, error_msg, {}
     
+    # Proxmox vzdump archives: vzdump-{lxc,qemu}-<id>-<YYYY_MM_DD-HH_MM_SS>.<ext>
+    # (.log and .notes companions are deliberately not matched)
+    VZDUMP_RE = re.compile(r'^vzdump-(lxc|qemu)-(\d+)-\d{4}_\d{2}_\d{2}-\d{2}_\d{2}_\d{2}\.(tar|vma)(\.(zst|gz|lzo))?$')
+
+    # A guest is expected if it has any archive newer than days * this factor;
+    # older-only guests (deleted, or excluded from the job) are ignored.
+    VZDUMP_EXPECTED_FACTOR = 3
+
+    def _find_vzdump_archives(self, backup_dir: str) -> List[Tuple[str, str, int, float]]:
+        """Return (guest_type, guest_id, size, mtime) for each vzdump archive in backup_dir."""
+        archives = []
+        try:
+            for entry in os.scandir(backup_dir):
+                m = self.VZDUMP_RE.match(entry.name)
+                if m and entry.is_file():
+                    st = entry.stat()
+                    archives.append((m.group(1), m.group(2), st.st_size, st.st_mtime))
+        except OSError as e:
+            self.logger.debug(f"Could not scan {backup_dir} for vzdump archives: {e}")
+        return archives
+
+    def check_vzdump_freshness(self, backup_config: BackupCheckConfig) -> Tuple[bool, str, Dict[str, Any]]:
+        """
+        Per-guest check for a Proxmox vzdump directory.
+
+        Every guest seen in the last days*VZDUMP_EXPECTED_FACTOR days must have an
+        archive newer than `days`; min_size applies to the sum of each guest's
+        newest archive (the latest complete set), not to every file in the window.
+        """
+        backup_dir = backup_config.backup_dir
+        days = backup_config.days
+        now = time.time()
+        fresh_cutoff = now - days * 86400
+        expected_cutoff = now - days * self.VZDUMP_EXPECTED_FACTOR * 86400
+
+        try:
+            latest: Dict[str, Tuple[str, int, float]] = {}
+            for gtype, gid, size, mtime in self._find_vzdump_archives(backup_dir):
+                if gid not in latest or mtime > latest[gid][2]:
+                    latest[gid] = (gtype, size, mtime)
+
+            expected = {gid: v for gid, v in latest.items() if v[2] >= expected_cutoff}
+            stale = sorted((gid for gid, v in expected.items() if v[2] < fresh_cutoff), key=int)
+            fresh = {gid: v for gid, v in expected.items() if v[2] >= fresh_cutoff}
+            total_size = sum(v[1] for v in fresh.values())
+
+            backup_info = {
+                'file_count': len(fresh),
+                'guest_count': len(fresh),
+                'guests_expected': len(expected),
+                'stale_guests': stale,
+                'total_size_bytes': total_size,
+                'total_size_human': bytes_to_human_readable(total_size),
+                'newest_file': max((v[2] for v in fresh.values()), default=None),
+                'min_required_human': backup_config.min_size,
+            }
+
+            errors = []
+            if not expected:
+                errors.append(f"No vzdump archives newer than {days * self.VZDUMP_EXPECTED_FACTOR} days in {backup_dir}")
+            if stale:
+                errors.append(f"No archive within {days} days for guest(s): {', '.join(stale)}")
+            if expected and total_size < backup_config.get_min_size_bytes():
+                errors.append(f"Latest backup set {bytes_to_human_readable(total_size)} is below "
+                              f"minimum requirement {backup_config.min_size}")
+
+            if errors:
+                error_msg = '; '.join(errors)
+                self.logger.warning(error_msg)
+                return False, error_msg, backup_info
+
+            self.logger.info(f"vzdump validation passed: {len(fresh)}/{len(expected)} guests fresh, "
+                             f"latest set {bytes_to_human_readable(total_size)}")
+            return True, "", backup_info
+
+        except Exception as e:
+            error_msg = f"Error checking vzdump backups in {backup_dir}: {e}"
+            self.logger.error(error_msg)
+            return False, error_msg, {}
+
     def run_all_checks(self, backup_configs: List[BackupCheckConfig], min_free_space: str) -> List[Dict[str, Any]]:
         """
         Run all backup validation checks for the provided configurations.
